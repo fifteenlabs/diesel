@@ -80,7 +80,12 @@ pub enum DecodeError {
         expected: &'static [&'static str],
     },
 
-    /// A struct variant's inner record had the wrong number of fields.
+    /// A struct variant's inner record had more values than the variant
+    /// has fields: a record of a newer declaration than this build's.
+    ///
+    /// Fewer is not this error. `ALTER TYPE … ADD FIELD` leaves the rows
+    /// written before it as they are, so a short record is an old one, and
+    /// its missing trailing fields decode as NULL.
     #[error("union variant {variant:?}: expected {expected} fields, got {got}")]
     FieldCount {
         /// The variant being decoded.
@@ -166,6 +171,12 @@ pub trait UnionSchema: Sized {
     /// them, as with `variants()` — and scalar variants emit an empty
     /// slice. Source of truth for rendering (e.g. `fifteen-cli db`) so the
     /// field layout never drifts from the Rust enum.
+    ///
+    /// The position of a dropped field (`#[union(dropped)]`) is the empty
+    /// string, which no field is named. A renderer zips these with a
+    /// record's values by position and must leave that position out; the
+    /// record may also have fewer values than there are names, when it was
+    /// written before a field was added.
     fn variant_fields() -> &'static [&'static [&'static str]];
 
     /// Tag byte for this instance.
@@ -226,6 +237,9 @@ pub trait UnionStructPayload: Sized {
     /// Declaration-order field names. Associated const (not a fn) so the
     /// `UnionSchema` derive can splice it into the enum's `variant_fields`
     /// static slice under const-promotion.
+    ///
+    /// The position of a dropped field is the empty string — see
+    /// [`UnionSchema::variant_fields`].
     const FIELD_NAMES: &'static [&'static str];
 
     /// `(name, sql_type)` pairs aligned with [`FIELD_NAMES`][Self::FIELD_NAMES],
@@ -233,11 +247,18 @@ pub trait UnionStructPayload: Sized {
     /// strings come from
     /// [`ddl_type_name`](crate::turso::union::ddl_type_name), so they are the
     /// storage classes the bind path actually produces.
+    ///
+    /// The position of a dropped field is `("DROPPED", "")`: the word the
+    /// declaration has there, and no type.
     fn sql_struct_fields() -> Vec<(&'static str, &'static str)>;
 
     /// Encode the payload's fields in declaration order.
     fn encode_fields(&self) -> EncodeResult<Vec<turso::Value>>;
 
     /// Rebuild the payload from field values in declaration order.
+    ///
+    /// `values` may be shorter than the field list, for a record written
+    /// before a field was added: the missing trailing fields are NULL. More
+    /// values than fields is [`DecodeError::FieldCount`].
     fn decode_fields(values: Vec<turso::Value>) -> Result<Self, DecodeError>;
 }

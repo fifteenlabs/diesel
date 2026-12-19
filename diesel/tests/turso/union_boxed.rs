@@ -665,16 +665,27 @@ fn a_payload_round_trips_through_its_own_field_codec() -> Result<()> {
     assert_eq!(values[7], turso::Value::Null);
     assert_eq!(FatPayload::decode_fields(values)?, none);
 
-    // A record of the wrong width is refused rather than padded or
-    // truncated — the guard that turns a drifted DDL into an error instead
-    // of a shifted read.
-    let err = FatPayload::decode_fields(vec![turso::Value::Null; 7])
-        .expect_err("a 7-field record is not a FatPayload");
+    // A record with more values than the type has fields is refused: no
+    // DDL of this type ever wrote it.
+    let err = FatPayload::decode_fields(vec![turso::Value::Null; 9])
+        .expect_err("a 9-field record is not a FatPayload");
     let msg = err.to_string();
     assert!(
-        msg.contains("expected 8 fields, got 7"),
+        msg.contains("expected 8 fields, got 9"),
         "unhelpful field-count error: {msg}"
     );
+
+    // A shorter record is a row from before `ALTER TYPE ... ADD FIELD`: the
+    // engine reads the missing fields as NULL, and so does the decoder. An
+    // `Option` field takes it as `None`.
+    let mut short = p.encode_fields().map_err(|e| anyhow::anyhow!("{e}"))?;
+    short.truncate(7);
+    assert_eq!(FatPayload::decode_fields(short)?, none);
+
+    // A field that is not an `Option` still refuses the NULL, by name.
+    let err = FatPayload::decode_fields(vec![turso::Value::Null; 7])
+        .expect_err("a NULL account is not a FatPayload");
+    assert!(err.to_string().contains("FatPayload.account"), "{err}");
 
     Ok(())
 }

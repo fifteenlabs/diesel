@@ -52,6 +52,34 @@
 //!   hatch for a Rust type whose storage is a per-field decision rather
 //!   than a property of the type, e.g. a `Vec<SharedString>` stored as a
 //!   JSON array in TEXT.
+//! * `#[union(dropped)]` on a field of a struct variant or of a payload —
+//!   the position of a field that `ALTER TYPE … DROP FIELD` dropped. See
+//!   the next section.
+//!
+//! # A struct type that changes
+//!
+//! Turso changes a STRUCT type in place: `ALTER TYPE t ADD FIELD f type`,
+//! `DROP FIELD f`, `RENAME FIELD a TO b` and `ALTER FIELD f TYPE type`
+//! rewrite the declaration and no row. A stored value is a record read by
+//! position, so the Rust side has to keep the positions:
+//!
+//! * **A new field goes last and is an `Option`.** `ADD FIELD` appends, and
+//!   a row written before it has no value there. The decoder reads a record
+//!   with fewer values than the type has fields the way the engine does —
+//!   the missing trailing fields are NULL — so `Option<T>` is `None` and any
+//!   other type is the field's own "unexpected NULL" error. A record with
+//!   *more* values than the type declares is still a `FieldCount` error:
+//!   that is an old build reading a newer database, and it must not guess.
+//! * **A dropped field keeps its position.** `DROP FIELD` leaves a
+//!   tombstone, written `DROPPED` in the declaration, and the fields after
+//!   it do not move. Keep the Rust field, give it the type `()` and mark it
+//!   `#[union(dropped)]`: it encodes as NULL, whatever an old row holds
+//!   there is skipped, `create_type_sql` writes `DROPPED`, and no field
+//!   identifier is emitted for it. Its name in the field-name lists is the
+//!   empty string.
+//! * **A renamed field is a renamed Rust field**, and a field's declared
+//!   type is a label the derive spells from the Rust type — `INT` for an
+//!   `i64`, so `ADD FIELD f INT`, not `BIGINT`, or the declarations differ.
 //!
 //! # The identifier module
 //!
@@ -253,7 +281,7 @@ pub(crate) fn expand_union_schema(input: &DeriveInput) -> syn::Result<TokenStrea
         .iter()
         .map(|v| match &v.shape {
             VariantShape::Struct { fields } => {
-                let names: Vec<String> = fields.iter().map(|f| f.stored_name()).collect();
+                let names: Vec<String> = fields.iter().map(|f| f.listed_name()).collect();
                 quote! { &[ #(#names),* ] }
             }
             VariantShape::Scalar { .. } => quote! { &[] },
@@ -411,6 +439,11 @@ fn emit_identifier_module(
             VariantShape::Struct { fields } => {
                 let mut field_types = Vec::new();
                 for (position, field) in fields.iter().enumerate() {
+                    // A dropped field has no identifier: there is nothing to
+                    // extract. The fields after it keep their positions.
+                    if field.dropped {
+                        continue;
+                    }
                     let field_ident = &field.ident;
                     let name = field_ident.to_string();
                     if matches!(name.as_str(), "variant" | "fields" | "TAG_NAME") {
@@ -446,7 +479,7 @@ fn emit_identifier_module(
                         }
                     });
                 }
-                let names: Vec<String> = fields.iter().map(|f| f.stored_name()).collect();
+                let names: Vec<String> = fields.iter().map(|f| f.listed_name()).collect();
                 let fields_doc = format!(
                     "The field set of `{}`, the STRUCT behind the `{tag}` variant. \
                      Fields are typed against it, so a field of some other variant \
@@ -566,6 +599,9 @@ fn emit_payload_identifier_module(
     let mut aliases = Vec::new();
     let mut field_types = Vec::new();
     for (position, field) in fields.iter().enumerate() {
+        if field.dropped {
+            continue;
+        }
         let field_ident = &field.ident;
         let name = field.stored_name();
         let alias = format_ident!("__sql_{}", field_ident);
@@ -622,6 +658,9 @@ struct ParsedField {
     /// `#[union(sql_type = …)]`, when the type's `TursoFieldType` default
     /// is not what this field wants.
     sql_type: Option<syn::Type>,
+    /// The position of a dropped field: encoded as NULL, skipped on
+    /// decode, declared as `DROPPED`. The Rust field is a `()`.
+    dropped: bool,
 }
 
 impl ParsedField {
@@ -630,6 +669,33 @@ impl ParsedField {
     /// and same hazard as a variant tag — see [`stored_name`].
     fn stored_name(&self) -> String {
         stored_name(&self.ident.to_string())
+    }
+
+    /// The entry of this field in `FIELD_NAMES` and `variant_fields()`: its
+    /// stored name, or the empty string for the position of a dropped field
+    /// — which no field can be named, since [`stored_name`] quotes it.
+    fn listed_name(&self) -> String {
+        if self.dropped {
+            String::new()
+        } else {
+            self.stored_name()
+        }
+    }
+
+    /// This field's entry in `AS STRUCT(…)`, as an expression of a `String`.
+    fn ddl_entry(&self) -> TokenStream2 {
+        if self.dropped {
+            return quote! { ::std::string::String::from("DROPPED") };
+        }
+        let st = self.sql_type_tokens();
+        let name = self.stored_name();
+        quote! {
+            ::std::format!(
+                "{} {}",
+                #name,
+                ::diesel::turso::union::ddl_type_name::<#st>(),
+            )
+        }
     }
 
     /// The SQL type this field encodes through — the override if there is
@@ -700,12 +766,17 @@ impl ParsedVariant {
                         ));
                     }
                     let field_attrs = UnionAttrs::parse(&only.attrs)?;
-                    field_attrs.reject(&only.attrs, &["sql_type"], "a field")?;
+                    field_attrs.reject(
+                        &only.attrs,
+                        &["sql_type"],
+                        "the value of a scalar variant",
+                    )?;
                     VariantShape::Scalar {
                         field: Box::new(ParsedField {
                             ident: format_ident!("__v"),
                             ty,
                             sql_type: field_attrs.sql_type,
+                            dropped: false,
                         }),
                     }
                 }
@@ -726,13 +797,13 @@ impl ParsedVariant {
                          flat on the Rust side",
                     ));
                 }
-                VariantShape::Struct {
-                    fields: named
-                        .named
-                        .iter()
-                        .map(ParsedField::from_syn)
-                        .collect::<syn::Result<_>>()?,
-                }
+                let fields: Vec<ParsedField> = named
+                    .named
+                    .iter()
+                    .map(ParsedField::from_syn)
+                    .collect::<syn::Result<_>>()?;
+                reject_only_dropped(&fields, v)?;
+                VariantShape::Struct { fields }
             }
         };
         Ok(Self {
@@ -763,10 +834,24 @@ impl ParsedVariant {
                 }
             }
             VariantShape::Struct { fields } => {
-                let binds: Vec<_> = fields.iter().map(|f| &f.ident).collect();
+                let binds = fields.iter().map(|f| {
+                    let fi = &f.ident;
+                    if f.dropped {
+                        quote! { #fi: _ }
+                    } else {
+                        quote! { #fi }
+                    }
+                });
                 let field_count = fields.len();
                 let pushes = fields.iter().map(|f| {
                     let fi = &f.ident;
+                    if f.dropped {
+                        // What the engine's own writers put at the position
+                        // of a dropped field.
+                        return quote! {
+                            __inner.push(::diesel::turso::driver::Value::Null);
+                        };
+                    }
                     let st = f.sql_type_tokens();
                     quote! {
                         __inner.push(::diesel::turso::union::encode_field::<#st, _>(#fi)?);
@@ -821,15 +906,25 @@ impl ParsedVariant {
                     .map(|f| {
                         let fi = &f.ident;
                         let ty = &f.ty;
-                        let st = f.sql_type_tokens();
                         let name = fi.to_string();
                         let var = format_ident!("__field_{}", fi);
+                        if f.dropped {
+                            // Whatever an old row still holds there is not
+                            // ours to read.
+                            return quote! {
+                                let _ = __it.next();
+                            };
+                        }
+                        let st = f.sql_type_tokens();
                         quote! {
-                            // Missing fields are caught by the FieldCount
-                            // guard below, so this .next() always has a value
-                            // when we reach it.
+                            // A record written before `ALTER TYPE … ADD
+                            // FIELD` has fewer values than the type has
+                            // fields. The engine reads a missing field as
+                            // NULL, and so does this: `Option<T>` is `None`,
+                            // any other type reports the NULL as the field
+                            // error it is.
                             let #var = ::diesel::turso::union::decode_field::<#st, #ty>(
-                                &__it.next().expect("field count already validated"),
+                                &__it.next().unwrap_or(::diesel::turso::driver::Value::Null),
                             ).map_err(|e| ::diesel::turso::union::DecodeError::Field {
                                 variant: #tag,
                                 field: #name,
@@ -840,6 +935,9 @@ impl ParsedVariant {
                     .collect::<Vec<_>>();
                 let field_builds = fields.iter().map(|f| {
                     let fi = &f.ident;
+                    if f.dropped {
+                        return quote! { #fi: () };
+                    }
                     let var = format_ident!("__field_{}", fi);
                     quote! { #fi: #var }
                 });
@@ -855,7 +953,9 @@ impl ParsedVariant {
                             ),
                         };
                         let __fields = ::diesel::turso::union::decode_record(&__inner_blob)?;
-                        if __fields.len() != #field_count {
+                        // More values than the type has positions is a
+                        // record of a newer declaration, and is refused.
+                        if __fields.len() > #field_count {
                             return ::std::result::Result::Err(
                                 ::diesel::turso::union::DecodeError::FieldCount {
                                     variant: #tag,
@@ -900,17 +1000,7 @@ impl ParsedVariant {
         match &self.shape {
             VariantShape::Scalar { .. } => None,
             VariantShape::Struct { fields } => {
-                let field_frags = fields.iter().map(|f| {
-                    let st = f.sql_type_tokens();
-                    let name = f.stored_name();
-                    quote! {
-                        ::std::format!(
-                            "{} {}",
-                            #name,
-                            ::diesel::turso::union::ddl_type_name::<#st>(),
-                        )
-                    }
-                });
+                let field_frags = fields.iter().map(|f| f.ddl_entry());
                 Some(quote! {
                     {
                         let __fields: ::std::vec::Vec<::std::string::String> =
@@ -929,7 +1019,14 @@ impl ParsedVariant {
                         <#payload_ty as ::diesel::turso::union::UnionStructPayload>
                             ::sql_struct_fields()
                             .into_iter()
-                            .map(|(n, t)| ::std::format!("{n} {t}"))
+                            .map(|(n, t)| {
+                                // The position of a dropped field has no type.
+                                if t.is_empty() {
+                                    ::std::string::ToString::to_string(n)
+                                } else {
+                                    ::std::format!("{n} {t}")
+                                }
+                            })
                             .collect();
                     ::std::format!(
                         "CREATE TYPE {name} AS STRUCT({fields})",
@@ -972,13 +1069,46 @@ impl ParsedVariant {
 impl ParsedField {
     fn from_syn(f: &syn::Field) -> syn::Result<Self> {
         let attrs = UnionAttrs::parse(&f.attrs)?;
-        attrs.reject(&f.attrs, &["sql_type"], "a field")?;
+        attrs.reject(&f.attrs, &["sql_type", "dropped"], "a field")?;
+        if attrs.dropped {
+            let is_unit = matches!(&f.ty, Type::Tuple(tuple) if tuple.elems.is_empty());
+            if !is_unit {
+                return Err(syn::Error::new_spanned(
+                    &f.ty,
+                    "UnionSchema: a #[union(dropped)] field marks the position of a field \
+                     that `ALTER TYPE ... DROP FIELD` dropped and holds no value, so its \
+                     type must be `()`",
+                ));
+            }
+            if attrs.sql_type.is_some() {
+                return Err(syn::Error::new_spanned(
+                    f,
+                    "UnionSchema: a #[union(dropped)] field has no SQL type: remove the \
+                     #[union(sql_type = ...)]",
+                ));
+            }
+        }
         Ok(Self {
             ident: f.ident.clone().expect("named field"),
             ty: f.ty.clone(),
             sql_type: attrs.sql_type,
+            dropped: attrs.dropped,
         })
     }
+}
+
+/// Refuse a field list with no field left, which Turso refuses too: a
+/// STRUCT type must have a field that is not `DROPPED`, and `DROP FIELD`
+/// never drops the last one.
+fn reject_only_dropped(fields: &[ParsedField], spanned: &dyn ToTokens) -> syn::Result<()> {
+    if !fields.is_empty() && fields.iter().all(|f| f.dropped) {
+        return Err(syn::Error::new_spanned(
+            spanned,
+            "UnionSchema: every field is #[union(dropped)], and a STRUCT type must keep \
+             a field that is not dropped",
+        ));
+    }
+    Ok(())
 }
 
 fn emit_create_type_sql(type_name: &str, variants: &[ParsedVariant]) -> TokenStream2 {
@@ -1030,6 +1160,9 @@ struct UnionAttrs {
     struct_type: Option<String>,
     sql_type: Option<syn::Type>,
     boxed: bool,
+    /// `#[union(dropped)]` on a field: the position of a field that
+    /// `ALTER TYPE ... DROP FIELD` dropped.
+    dropped: bool,
 }
 
 impl UnionAttrs {
@@ -1047,6 +1180,8 @@ impl UnionAttrs {
                     out.sql_type = Some(meta.value()?.parse::<Type>()?);
                 } else if meta.path.is_ident("boxed") {
                     out.boxed = true;
+                } else if meta.path.is_ident("dropped") {
+                    out.dropped = true;
                 } else {
                     return Err(meta.error(format!("unknown #[union] key: {:?}", meta.path)));
                 }
@@ -1066,6 +1201,7 @@ impl UnionAttrs {
             ("struct_type", self.struct_type.is_some()),
             ("sql_type", self.sql_type.is_some()),
             ("boxed", self.boxed),
+            ("dropped", self.dropped),
         ];
         for (key, present) in set {
             if present && !allowed.contains(&key) {
@@ -1074,9 +1210,14 @@ impl UnionAttrs {
                     .find(|a| a.path().is_ident("union"))
                     .map(|a| a.to_token_stream())
                     .unwrap_or_default();
+                let written = if matches!(key, "boxed" | "dropped") {
+                    key.to_string()
+                } else {
+                    format!("{key} = …")
+                };
                 return Err(syn::Error::new_spanned(
                     span,
-                    format!("UnionSchema: #[union({key} = …)] is not accepted on {position}"),
+                    format!("UnionSchema: #[union({written})] is not accepted on {position}"),
                 ));
             }
         }
@@ -1126,13 +1267,18 @@ pub(crate) fn expand_struct_payload(input: &DeriveInput) -> syn::Result<TokenStr
         .iter()
         .map(ParsedField::from_syn)
         .collect::<syn::Result<_>>()?;
+    reject_only_dropped(&fields, &input.ident)?;
 
-    let field_name_lits: Vec<String> = fields.iter().map(|f| f.stored_name()).collect();
+    let field_name_lits: Vec<String> = fields.iter().map(|f| f.listed_name()).collect();
     let field_count = fields.len();
     let struct_name_lit = struct_ident.to_string();
 
     let encode_pushes = fields.iter().map(|f| {
         let fi = &f.ident;
+        if f.dropped {
+            // The engine's own writers put NULL at a dropped position.
+            return quote! { __out.push(::diesel::turso::driver::Value::Null); };
+        }
         let st = f.sql_type_tokens();
         quote! {
             __out.push(::diesel::turso::union::encode_field::<#st, _>(&self.#fi)?);
@@ -1142,12 +1288,22 @@ pub(crate) fn expand_struct_payload(input: &DeriveInput) -> syn::Result<TokenStr
     let decode_fields = fields.iter().map(|f| {
         let fi = &f.ident;
         let ty = &f.ty;
-        let st = f.sql_type_tokens();
         let name = fi.to_string();
         let var = format_ident!("__field_{}", fi);
+        if f.dropped {
+            // Whatever an old row still holds there is not ours to read.
+            return quote! {
+                let _ = __it.next();
+            };
+        }
+        let st = f.sql_type_tokens();
         quote! {
+            // A record written before `ALTER TYPE ... ADD FIELD` is shorter
+            // than the type: the engine reads the missing field as NULL, and
+            // so does this. `Option<T>` takes it as `None`; any other type
+            // reports the NULL as the field error it is.
             let #var = ::diesel::turso::union::decode_field::<#st, #ty>(
-                &__it.next().expect("field count already validated"),
+                &__it.next().unwrap_or(::diesel::turso::driver::Value::Null),
             ).map_err(|e| ::diesel::turso::union::DecodeError::Field {
                 variant: #struct_name_lit,
                 field: #name,
@@ -1157,11 +1313,17 @@ pub(crate) fn expand_struct_payload(input: &DeriveInput) -> syn::Result<TokenStr
     });
     let decode_builds = fields.iter().map(|f| {
         let fi = &f.ident;
+        if f.dropped {
+            return quote! { #fi: () };
+        }
         let var = format_ident!("__field_{}", fi);
         quote! { #fi: #var }
     });
 
     let sql_rows = fields.iter().map(|f| {
+        if f.dropped {
+            return quote! { ("DROPPED", "") };
+        }
         let st = f.sql_type_tokens();
         let name = f.stored_name();
         quote! { (#name, ::diesel::turso::union::ddl_type_name::<#st>()) }
@@ -1198,7 +1360,9 @@ pub(crate) fn expand_struct_payload(input: &DeriveInput) -> syn::Result<TokenStr
             fn decode_fields(
                 __values: ::std::vec::Vec<::diesel::turso::driver::Value>,
             ) -> ::std::result::Result<Self, ::diesel::turso::union::DecodeError> {
-                if __values.len() != #field_count {
+                // More values than the type has positions is still a
+                // mismatch; fewer is a row from before a field was added.
+                if __values.len() > #field_count {
                     return ::std::result::Result::Err(
                         ::diesel::turso::union::DecodeError::FieldCount {
                             variant: #struct_name_lit,
@@ -1308,6 +1472,112 @@ mod tests {
             "#,
         )
         .expect("a union with ordinary tags expands");
+    }
+
+    /// `#[union(dropped)]` holds the position of a dropped field, on a
+    /// field of a struct variant and of a payload, and nowhere else.
+    #[test]
+    fn a_dropped_field_expands_where_a_struct_has_fields() {
+        let tokens = expand(
+            r#"
+            enum K {
+                Telegram { chat_id: i64, #[union(dropped)] photo_id: (), hash: Option<i64> },
+            }
+            "#,
+        )
+        .expect("a struct variant with a dropped field expands")
+        .to_string();
+        assert!(
+            tokens.contains("\"DROPPED\""),
+            "the DDL names the tombstone"
+        );
+        // No identifier and no SQL type alias for the tombstone, and the
+        // field after it keeps position 2.
+        assert!(!tokens.contains("__sql_telegram_photo_id"), "{tokens}");
+        assert!(tokens.contains("__sql_telegram_hash"), "{tokens}");
+        assert!(tokens.contains("const INDEX : usize = 2usize"), "{tokens}");
+        assert!(!tokens.contains("const INDEX : usize = 1usize"), "{tokens}");
+
+        let tokens = expand_payload(
+            r#"
+            struct P { #[union(dropped)] old: (), chat_id: i64 }
+            "#,
+        )
+        .expect("a payload with a dropped field expands")
+        .to_string();
+        assert!(tokens.contains("(\"DROPPED\" , \"\")"), "{tokens}");
+        assert!(tokens.contains("const INDEX : usize = 1usize"), "{tokens}");
+        assert!(!tokens.contains("const INDEX : usize = 0usize"), "{tokens}");
+    }
+
+    /// Each misuse of `#[union(dropped)]` is a compile error that says what
+    /// to write instead.
+    #[test]
+    fn a_misused_dropped_marker_is_refused_at_derive_time() {
+        // A tombstone holds no value, so a type other than `()` would be a
+        // field the row can never fill.
+        for src in [
+            "enum K { A { #[union(dropped)] old: i64, b: i64 } }",
+            "enum K { A { #[union(dropped)] old: Option<String>, b: i64 } }",
+            "enum K { A { #[union(dropped)] old: ((),), b: i64 } }",
+        ] {
+            let message = expand(src).expect_err(src).to_string();
+            assert!(message.contains("must be `()`"), "{src}: {message}");
+        }
+        let message = expand_payload("struct P { #[union(dropped)] old: String, b: i64 }")
+            .expect_err("a payload tombstone with a type")
+            .to_string();
+        assert!(message.contains("must be `()`"), "{message}");
+
+        // It has no SQL type either.
+        let message = expand(
+            "enum K { A { #[union(dropped, sql_type = diesel::sql_types::Text)] old: (), b: i64 } }",
+        )
+        .expect_err("a tombstone with a sql_type")
+        .to_string();
+        assert!(message.contains("has no SQL type"), "{message}");
+
+        // A struct of tombstones only is a type Turso refuses to declare.
+        let message =
+            expand("enum K { A { #[union(dropped)] old: (), #[union(dropped)] older: () } }")
+                .expect_err("every field dropped")
+                .to_string();
+        assert!(
+            message.contains("every field is #[union(dropped)]"),
+            "{message}"
+        );
+        let message = expand_payload("struct P { #[union(dropped)] old: () }")
+            .expect_err("every payload field dropped")
+            .to_string();
+        assert!(
+            message.contains("every field is #[union(dropped)]"),
+            "{message}"
+        );
+
+        // And it is a property of a struct's field: not of a variant, of a
+        // scalar variant's value, of a boxed variant, or of the enum.
+        for (src, position) in [
+            ("enum K { #[union(dropped)] A { b: i64 } }", "a variant"),
+            ("enum K { #[union(dropped)] A(i64) }", "a variant"),
+            ("enum K { #[union(boxed, dropped)] A(Box<P>) }", "a variant"),
+            (
+                "enum K { A(#[union(dropped)] ()) }",
+                "the value of a scalar variant",
+            ),
+            ("#[union(dropped)] enum K { A(i64) }", "the enum"),
+        ] {
+            let message = expand(src).expect_err(src).to_string();
+            assert!(
+                message.contains("#[union(dropped)] is not accepted on")
+                    && message.contains(position),
+                "{src}: {message}"
+            );
+        }
+    }
+
+    fn expand_payload(src: &str) -> syn::Result<proc_macro2::TokenStream> {
+        let input: syn::DeriveInput = syn::parse_str(src).expect("test input parses");
+        super::expand_struct_payload(&input)
     }
 
     fn expand(src: &str) -> syn::Result<proc_macro2::TokenStream> {

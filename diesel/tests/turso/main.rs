@@ -42,6 +42,7 @@ mod sql_text;
 mod statement_cache;
 mod stream_cancellation;
 mod strict_type_support;
+mod struct_field_evolution;
 mod subselect_limit;
 mod to_sql_owned;
 mod transaction_recovery;
