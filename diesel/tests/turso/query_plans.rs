@@ -19,7 +19,8 @@
 //!   restriction that stopped being sargable at all — a rendering change that
 //!   buries a column inside a function, a filter that moved into a subquery,
 //!   an index whose leading column no longer matches what the DSL emits.
-//! - the plan contains no `USE SORTER FOR ORDER BY`. This is the half that
+//! - the plan contains no `USE SORTER FOR ORDER BY` and no `USE TEMP B-TREE
+//!   FOR ORDER BY`, which is the same sort bounded by a `LIMIT`. This is the half that
 //!   would actually have caught the 12 ms regression, because that plan still
 //!   used *an* index — the PK autoindex — so an assertion on the word "INDEX",
 //!   or even on a specific index name, can pass on a plan that is a hundred
@@ -117,9 +118,41 @@ async fn setup() -> Result<TursoConnection> {
 
 // ── the helpers ──────────────────────────────────────────────────────────
 
-/// The phrase the whole file is organised around. Turso spells it exactly as
-/// SQLite does, and its presence in a paged read is the regression.
-const SORTER: &str = "USE SORTER FOR ORDER BY";
+/// The phrases the whole file is organised around. Turso has two ways to
+/// sort for an `ORDER BY` and names each in the plan: a sorter over every
+/// row, and — when a `LIMIT` bounds how many rows can be returned — a temp
+/// b-tree that keeps the best ones. Both read every row that matches the
+/// restriction before the first is returned, and so either in a paged read
+/// is the regression.
+const SORTERS: [&str; 2] = ["USE SORTER FOR ORDER BY", "USE TEMP B-TREE FOR ORDER BY"];
+
+/// Whether the plan sorts for its `ORDER BY` rather than reading the rows
+/// in the order of an index.
+fn sorts(detail: &str) -> bool {
+    SORTERS.iter().any(|phrase| detail.contains(phrase))
+}
+
+/// The two phrases must stay the ones Turso prints, or every "does not
+/// sort" assertion below passes on a plan that sorts. One query for each.
+#[tokio::test(flavor = "current_thread")]
+async fn both_ways_to_sort_are_recognised() -> Result<()> {
+    let mut conn = setup().await?;
+    let unbounded = plan(&mut conn, &messages::table.order(messages::body.asc())).await?;
+    assert!(
+        unbounded.contains(SORTERS[0]),
+        "an ORDER BY no index serves, with no LIMIT: {unbounded}"
+    );
+    let bounded = plan(
+        &mut conn,
+        &messages::table.order(messages::body.asc()).limit(50),
+    )
+    .await?;
+    assert!(
+        bounded.contains(SORTERS[1]),
+        "an ORDER BY no index serves, with a LIMIT: {bounded}"
+    );
+    Ok(())
+}
 
 #[derive(QueryableByName, Debug)]
 struct PlanStep {
@@ -166,8 +199,8 @@ where
 /// rows into a sorter.
 ///
 /// This is the assertion the 12 ms plan would have failed and every
-/// index-name assertion would have passed. `USE SORTER FOR ORDER BY` means
-/// every row matching the restriction was read and buffered before the `LIMIT`
+/// index-name assertion would have passed. `USE SORTER FOR ORDER BY`, or
+/// `USE TEMP B-TREE FOR ORDER BY` under a `LIMIT`, means every row matching the restriction was read and buffered before the `LIMIT`
 /// could discard all but the first page: on a 9.4k-message thread, 9.4k rows
 /// of work to return 50. It is the difference between a paged read whose cost
 /// is the page and one whose cost is the conversation.
@@ -177,7 +210,7 @@ where
 {
     let detail = plan(conn, query).await?;
     assert!(
-        !detail.contains(SORTER),
+        !sorts(&detail),
         "the ORDER BY should come from an index, not a sorter\n  {}\nplan:\n  {detail}",
         rendered(query)
     );
@@ -259,8 +292,11 @@ async fn scalar_subquery_compared_with_eq_keeps_the_index() -> Result<()> {
 /// LIST SUBQUERY 1
 ///  / SEARCH threads USING COVERING INDEX threads_by_key (key=?)
 ///  / SEARCH messages USING INDEX messages_by_thread_date (thread_id=?)
-///  / USE SORTER FOR ORDER BY
+///  / USE TEMP B-TREE FOR ORDER BY
 /// ```
+///
+/// (`USE SORTER FOR ORDER BY` before Turso bounded the sort by the `LIMIT`.
+/// The bound saves memory, not reads.)
 ///
 /// So it is *not* the whole of what the app hit: there the fallback went all
 /// the way down to the primary key's autoindex, which on 9.4k rows is what
@@ -302,7 +338,7 @@ async fn in_subquery_loses_the_index_ordering() -> Result<()> {
         "the restriction still reaches the index — which is the trap: {detail}"
     );
     assert!(
-        detail.contains(SORTER),
+        sorts(&detail),
         "the ordering does not survive the list, and this test is the record \
          of that; if Turso has learned better, update the comment above: {detail}"
     );
@@ -711,10 +747,7 @@ where
         json_plan, expected,
         "binding the IN list as JSON changed the plan.\n  json: {json_sql}\n  ansi: {ansi_sql}"
     );
-    assert!(
-        !json_plan.contains(SORTER),
-        "and it must not sort: {json_plan}"
-    );
+    assert!(!sorts(&json_plan), "and it must not sort: {json_plan}");
     Ok(())
 }
 
@@ -866,6 +899,6 @@ async fn an_empty_list_still_plans_through_the_index() -> Result<()> {
         !detail.contains("SCAN messages"),
         "and specifically not a full scan: {detail}"
     );
-    assert!(!detail.contains(SORTER), "and it must not sort: {detail}");
+    assert!(!sorts(&detail), "and it must not sort: {detail}");
     Ok(())
 }
